@@ -46,18 +46,23 @@ jobs:
 
       - name: Determine Upstream Rebase Target
         id: target
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ -n "${{ github.event.inputs.target_tag }}" ]; then
             REBASE_TARGET="${{ github.event.inputs.target_tag }}"
           else
-            # Get latest official release tag from Google
-            LATEST_TAG=$(curl -s https://api.github.com/repos/google/cadvisor/releases/latest | jq -r '.tag_name')
+            # Get latest official release tag from Google using authenticated GitHub API
+            LATEST_TAG=$(gh api repos/google/cadvisor/releases/latest --jq '.tag_name' 2>/dev/null || true)
             if [ "$LATEST_TAG" = "null" ] || [ -z "$LATEST_TAG" ]; then
-              echo "Could not fetch release tag from API. Falling back to upstream/master."
-              REBASE_TARGET="upstream/master"
-            else
-              REBASE_TARGET="$LATEST_TAG"
+              echo "Could not fetch release tag from GitHub API. Falling back to latest upstream semver tag."
+              LATEST_TAG=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
             fi
+            if [ -z "$LATEST_TAG" ]; then
+              echo "::error::Could not determine latest upstream release tag from GitHub API or upstream git tags."
+              exit 1
+            fi
+            REBASE_TARGET="$LATEST_TAG"
           fi
           echo "Target for rebase: $REBASE_TARGET"
           echo "target=$REBASE_TARGET" >> $GITHUB_OUTPUT
@@ -106,11 +111,11 @@ jobs:
 
       - name: Set up QEMU
         if: steps.check_state.outputs.needs_rebase == 'true' && steps.rebase_step.outputs.rebase_status == 'success'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         if: steps.check_state.outputs.needs_rebase == 'true' && steps.rebase_step.outputs.rebase_status == 'success'
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
         if: steps.check_state.outputs.needs_rebase == 'true' && steps.rebase_step.outputs.rebase_status == 'success'
@@ -134,36 +139,43 @@ jobs:
         id: image_info
         run: |
           TARGET="${{ steps.target.outputs.target }}"
+          # Sanitize target into a valid OCI/Docker image tag (e.g. "upstream/master" -> "upstream-master")
+          IMAGE_TAG=$(echo "$TARGET" | sed -E 's/[^a-zA-Z0-9._-]+/-/g; s/^[.-]+//; s/-+$//')
+          if [ -z "$IMAGE_TAG" ]; then
+            echo "::error::Sanitized Docker image tag is empty for target '$TARGET'."
+            exit 1
+          fi
           REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
 
           # GitHub Container Registry tags
-          TAGS="ghcr.io/${REPO_LOWER}:${TARGET},ghcr.io/${REPO_LOWER}:${TARGET}-ssl,ghcr.io/${REPO_LOWER}:latest"
+          TAGS="ghcr.io/${REPO_LOWER}:${IMAGE_TAG},ghcr.io/${REPO_LOWER}:${IMAGE_TAG}-ssl,ghcr.io/${REPO_LOWER}:latest"
 
           # Docker Hub tags (if secret is configured)
           if [ -n "${{ secrets.DOCKERHUB_USERNAME }}" ]; then
             DH_USER=$(echo "${{ secrets.DOCKERHUB_USERNAME }}" | tr '[:upper:]' '[:lower:]')
-            TAGS="${TAGS},${DH_USER}/cadvisor-ssl:${TARGET},${DH_USER}/cadvisor-ssl:${TARGET}-ssl,${DH_USER}/cadvisor-ssl:latest"
+            TAGS="${TAGS},${DH_USER}/cadvisor-ssl:${IMAGE_TAG},${DH_USER}/cadvisor-ssl:${IMAGE_TAG}-ssl,${DH_USER}/cadvisor-ssl:latest"
             echo "Docker Hub enabled for user: ${DH_USER}"
           fi
 
+          echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
           echo "tags=$TAGS" >> $GITHUB_OUTPUT
           echo "ghcr_name=ghcr.io/${REPO_LOWER}" >> $GITHUB_OUTPUT
 
       - name: Build and Push Docker Container
         if: steps.check_state.outputs.needs_rebase == 'true' && steps.rebase_step.outputs.rebase_status == 'success'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./deploy/Dockerfile
           platforms: linux/amd64,linux/arm64
           build-args: |
-            VERSION=${{ steps.target.outputs.target }}-ssl
+            VERSION=${{ steps.image_info.outputs.image_tag }}-ssl
           push: true
           tags: ${{ steps.image_info.outputs.tags }}
 
       - name: Sync README to Docker Hub
         if: env.DOCKERHUB_USERNAME != '' && steps.check_state.outputs.needs_rebase == 'true' && steps.rebase_step.outputs.rebase_status == 'success'
-        uses: peter-evans/dockerhub-description@v4
+        uses: peter-evans/dockerhub-description@v5
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -183,8 +195,8 @@ jobs:
           RELEASE_TAG="${TARGET}-ssl"
           GHCR_IMAGE="${{ steps.image_info.outputs.ghcr_name }}"
 
-          # Only create release if target was a tag, not upstream/master
-          if [ "$TARGET" != "upstream/master" ]; then
+          # Only create release if target is an upstream git tag (not a branch ref like upstream/master)
+          if git show-ref --tags --verify --quiet "refs/tags/$TARGET"; then
             # Ensure tag points to current HEAD and push with --force (fully idempotent)
             git tag -fa "$RELEASE_TAG" -m "cAdvisor $RELEASE_TAG with native SSL/TLS support"
             git push origin "$RELEASE_TAG" --force
