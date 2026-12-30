@@ -15,6 +15,7 @@ permissions:
   contents: write
   packages: write
   issues: write
+  actions: write
 
 jobs:
   rebase-and-build:
@@ -255,4 +256,59 @@ jobs:
             });
         env:
           TARGET_NAME: ${{ steps.target.outputs.target }}
+
+      - name: Prune Old Workflow Runs
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          # Retain latest 10 successful and 10 unsuccessful completed runs (accounting for the current run)
+          if [ "$JOB_STATUS" = "success" ]; then
+            KEEP_SUCCESS=9
+            KEEP_UNSUCCESSFUL=10
+          else
+            KEEP_SUCCESS=10
+            KEEP_UNSUCCESSFUL=9
+          fi
+
+          RUNS_FILE=$(mktemp)
+          trap 'rm -f "$RUNS_FILE"' EXIT
+
+          gh api --paginate "repos/${GH_REPO}/actions/workflows/rebase-and-build.yml/runs?status=completed&per_page=100" \
+            | jq -s --argjson current_run_id "$CURRENT_RUN_ID" '
+                [.[] | .workflow_runs[] | select(.id != $current_run_id)]
+                | sort_by(.created_at) | reverse
+              ' > "$RUNS_FILE"
+
+          SUCCESS_COUNT=$(jq '[.[] | select(.conclusion == "success")] | length' "$RUNS_FILE")
+          UNSUCCESSFUL_COUNT=$(jq '[.[] | select(.conclusion != "success")] | length' "$RUNS_FILE")
+          echo "Completed runs before cleanup: ${SUCCESS_COUNT} successful, ${UNSUCCESSFUL_COUNT} unsuccessful (retaining ${KEEP_SUCCESS} prior successful + ${KEEP_UNSUCCESSFUL} prior unsuccessful)."
+
+          mapfile -t DELETE_IDS < <(jq -r \
+            --argjson keep_success "$KEEP_SUCCESS" \
+            --argjson keep_unsuccessful "$KEEP_UNSUCCESSFUL" '
+              (([.[] | select(.conclusion == "success")][$keep_success:]) +
+               ([.[] | select(.conclusion != "success")][$keep_unsuccessful:]))
+              | .[].id
+            ' "$RUNS_FILE")
+
+          if [ "${#DELETE_IDS[@]}" -eq 0 ]; then
+            echo "No old workflow runs to delete."
+            exit 0
+          fi
+
+          echo "Deleting ${#DELETE_IDS[@]} old workflow run(s)..."
+          DELETED=0
+          for RUN_ID in "${DELETE_IDS[@]}"; do
+            if gh api -X DELETE "repos/${GH_REPO}/actions/runs/${RUN_ID}" >/dev/null; then
+              DELETED=$((DELETED + 1))
+            else
+              echo "Warning: failed to delete workflow run ${RUN_ID}"
+            fi
+          done
+          echo "Deleted ${DELETED}/${#DELETE_IDS[@]} old workflow run(s)."
 
